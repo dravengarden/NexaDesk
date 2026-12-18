@@ -1,0 +1,836 @@
+//! Real Linux host (`Platform` implementation): process-level `LinuxDesktopSession`
+//! (GNOME Mutter RemoteDesktop + ScreenCast), PipeWire video/audio/cursor via `Fanout`,
+//! dynamic-loaded NVENC hardware encoding (HEVC 4:4:4 / 4:2:0 / H.264 + RFI), `reis`
+//! EIS input injection with region geometry & `xkbcommon` keymap lookup, and shared-peer
+//! Mutter Selection clipboard.
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
+use std::time::Instant;
+
+use bytes::Bytes;
+use nexa_clip::{
+    ClipKind, ClipboardBackend, FormatInfo, Gen, LocalSnapshot, platform::linux::LinuxClipboard,
+};
+use nexa_input::{
+    Hid,
+    platform::linux::{EisRegion, Injector, TextInjectResult},
+};
+use nexa_media::{
+    AudioCapture, AudioEncoder, CaptureConfig, Capturer, CursorSource, Encoder, EncoderConfig,
+    linux::{
+        ClipboardChannel, LinuxCaptureHub, LinuxCursorSource, LinuxDisplay, OpusEncoder,
+        PipeWireAudioCapture, SessionBroker, create_encoder,
+    },
+};
+use nexa_session::{clip::ClipPlatform, input::InputSink};
+
+use nexa_agent::{Platform, ScreenInfo};
+
+enum EisState {
+    Uninitialized,
+    Ready(Arc<Mutex<Injector>>),
+    Unavailable(String),
+}
+
+pub struct RealPlatform {
+    broker: Arc<dyn SessionBroker>,
+    capture: Arc<LinuxCaptureHub>,
+    /// True once EIS handshake succeeded; false if EIS probe/connect failed.
+    eis_available: Arc<AtomicBool>,
+    /// Single shared EIS connection per broker session.
+    /// `xdg-desktop-portal` allows `ConnectToEIS` only once per RemoteDesktop
+    /// session, so every `EiSink` shares this `Injector` instead of reconnecting.
+    eis_state: Arc<Mutex<EisState>>,
+    /// EIS regions observed from the most recent EIS connection, used to refine
+    /// broker-supplied initial display coordinates (two-stage geometry model).
+    eis_regions: Arc<Mutex<Vec<EisRegion>>>,
+    /// Shared handle to the active Linux clipboard so unmappable Unicode/CJK text
+    /// can be placed in the dedicated synthetic clipboard slot without clobbering `owned`.
+    clipboard_ref: Arc<Mutex<Option<Arc<Mutex<LinuxClipboard>>>>>,
+}
+
+impl RealPlatform {
+    /// Creates a `RealPlatform` backed directly by `MutterDirectBroker` (useful for
+    /// tests and headless GNOME callers).
+    #[cfg(test)]
+    pub fn new(use_virtual_monitor: bool) -> Self {
+        Self::from_broker(nexa_media::linux::MutterDirectBroker::new(
+            use_virtual_monitor,
+        ))
+    }
+
+    /// Creates a `RealPlatform` backed by any [`SessionBroker`] (`MutterDirectBroker`,
+    /// `PortalBroker`, or `ExtWaylandBroker`).
+    pub fn from_broker(broker: Arc<dyn SessionBroker>) -> Self {
+        let capture = LinuxCaptureHub::new(Arc::clone(&broker));
+        let plat = Self {
+            broker,
+            capture,
+            eis_available: Arc::new(AtomicBool::new(false)),
+            eis_state: Arc::new(Mutex::new(EisState::Uninitialized)),
+            eis_regions: Arc::new(Mutex::new(Vec::new())),
+            clipboard_ref: Arc::new(Mutex::new(None)),
+        };
+
+        // Connect EIS up front for non-interactive brokers (MutterDirect / ExtWayland)
+        // so `input_available()` and EIS regions are ready before handshake Accept.
+        // For PortalBroker, EIS is initialized once right after `displays()` opens the
+        // portal session (never from `input_available()`, which runs on tokio workers).
+        if matches!(
+            plat.broker.kind(),
+            nexa_media::linux::BrokerKind::MutterDirect
+                | nexa_media::linux::BrokerKind::ExtWayland
+        ) {
+            let _ = plat.ensure_eis();
+        }
+
+        plat
+    }
+
+    /// Ensures the single per-session EIS connection is established and cached.
+    fn ensure_eis(&self) -> Result<Arc<Mutex<Injector>>, String> {
+        let mut state = self.eis_state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            EisState::Ready(inj) => return Ok(Arc::clone(inj)),
+            EisState::Unavailable(err) => return Err(err.clone()),
+            EisState::Uninitialized => {}
+        }
+
+        let res = self
+            .broker
+            .connect_eis()
+            .map_err(|e| e.to_string())
+            .and_then(|fd| {
+                let mut inj = Injector::from_eis_fd(fd)?;
+                let ready = inj.is_ready();
+                let regs = inj.regions();
+                if !regs.is_empty() {
+                    *self.eis_regions.lock().unwrap_or_else(|e| e.into_inner()) = regs;
+                }
+                if !ready {
+                    return Err("EIS handshake completed with no usable input devices".into());
+                }
+                Ok(Arc::new(Mutex::new(inj)))
+            });
+
+        match res {
+            Ok(inj) => {
+                self.eis_available.store(true, Relaxed);
+                *state = EisState::Ready(Arc::clone(&inj));
+                Ok(inj)
+            }
+            Err(err) => {
+                self.eis_available.store(false, Relaxed);
+                *state = EisState::Unavailable(err.clone());
+                Err(err)
+            }
+        }
+    }
+}
+
+struct EiSink {
+    inj: Arc<Mutex<Injector>>,
+    clipboard: Arc<Mutex<Option<Arc<Mutex<LinuxClipboard>>>>>,
+}
+
+impl InputSink for EiSink {
+    fn key(&mut self, hid: u32, down: bool, repeat: bool, now: Instant) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key(Hid(hid), down, repeat, now);
+    }
+
+    fn move_absolute(&mut self, x: f64, y: f64) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .move_absolute(x, y);
+    }
+
+    fn move_relative(&mut self, dx: i32, dy: i32) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .move_relative(dx, dy);
+    }
+
+    fn button(&mut self, button: u32, down: bool, at: Option<(f64, f64)>, now: Instant) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .button(button, down, at, now);
+    }
+
+    fn wheel(&mut self, dx: i32, dy: i32) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wheel(dx, dy);
+    }
+
+    fn text(&mut self, text: &str) {
+        let inject_res = self
+            .inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .text(text);
+        if inject_res == TextInjectResult::NeedsClipboard {
+            // Compositor lacks `ei_text` and active XKB keymap cannot type this text
+            // (e.g. CJK): place it in the dedicated synthetic clipboard slot without
+            // clobbering viewer-synced `owned` clipboard or auto-injecting Ctrl+V.
+            let board = self
+                .clipboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(board) = board {
+                let _ = board
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_synthetic_text(text);
+            }
+        }
+    }
+
+    fn apply_key_state(&mut self, pressed: &[u32], now: Instant) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_key_state(pressed, now);
+    }
+
+    fn poll_timeout(&mut self, now: Instant) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll_timeout(now);
+    }
+
+    fn release_all(&mut self, now: Instant) {
+        self.inj
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_all(now);
+    }
+
+    fn system(&mut self, action: nexa_session::proto::SystemAction, _now: Instant) {
+        match action {
+            nexa_session::proto::SystemAction::LockScreen => {
+                let _ = std::process::Command::new("loginctl")
+                    .arg("lock-session")
+                    .status();
+            }
+        }
+    }
+}
+
+struct SharedClipboard(Arc<Mutex<LinuxClipboard>>);
+
+impl ClipboardBackend for SharedClipboard {
+    fn read_formats(&mut self) -> nexa_clip::Result<Vec<FormatInfo>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_formats()
+    }
+
+    fn read(&mut self, kind: ClipKind) -> nexa_clip::Result<Vec<u8>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).read(kind)
+    }
+
+    fn write_promise(
+        &mut self,
+        generation: Gen,
+        formats: &[FormatInfo],
+        inline: &[(ClipKind, Bytes)],
+    ) -> nexa_clip::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_promise(generation, formats, inline)
+    }
+}
+
+impl ClipPlatform for SharedClipboard {
+    fn poll(&mut self) -> nexa_clip::Result<Option<LocalSnapshot>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).poll()
+    }
+}
+
+fn describe(d: &LinuxDisplay, regions: &[EisRegion]) -> ScreenInfo {
+    // Two-stage geometry model: refine broker-supplied initial origin/size with the
+    // matching EIS region (by `mapping_id`, or single-region fallback for virtual monitor)
+    // so input coordinates always match EIS logical space on GNOME & KDE Plasma 6.
+    let matched = if !d.mapping_id.is_empty() {
+        regions
+            .iter()
+            .find(|r| r.mapping_id.as_deref() == Some(d.mapping_id.as_str()))
+    } else if regions.len() == 1 {
+        regions.first()
+    } else {
+        None
+    };
+
+    let (origin_points, size_points) = if let Some(r) = matched
+        && r.width > 0
+        && r.height > 0
+    {
+        (
+            (f64::from(r.x), f64::from(r.y)),
+            (f64::from(r.width), f64::from(r.height)),
+        )
+    } else {
+        (d.origin_points, d.size_points)
+    };
+
+    ScreenInfo {
+        display_id: d.display_id,
+        origin_points,
+        size_points,
+        size_pixels: d.size_pixels,
+        refresh_hz: d.refresh_hz,
+        name: d.name.clone(),
+    }
+}
+
+impl Platform for RealPlatform {
+    fn screen(&self) -> Result<ScreenInfo, String> {
+        let list = self.displays()?;
+        list.into_iter()
+            .next()
+            .ok_or_else(|| "no active Linux display found".to_owned())
+    }
+
+    fn displays(&self) -> Result<Vec<ScreenInfo>, String> {
+        let list = self.broker.displays().map_err(|e| e.to_string())?;
+        // For PortalBroker, `displays()` establishes the portal session; initialize the
+        // single-use EIS connection right here (once) so `eis_available` and EIS regions
+        // are ready before handshake Accept and `input_available()` never blocks on tokio.
+        if self.broker.kind() == nexa_media::linux::BrokerKind::Portal {
+            let _ = self.ensure_eis();
+        }
+        let regs = self
+            .eis_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(list.iter().map(|d| describe(d, &regs)).collect())
+    }
+
+    fn cursor_source(&self) -> Option<Box<dyn CursorSource>> {
+        Some(Box::new(LinuxCursorSource::new(self.capture.cursor_hub())))
+    }
+
+    fn audio_capture(&self, _display_id: u32) -> Result<Box<dyn AudioCapture>, String> {
+        let cap = PipeWireAudioCapture::start().map_err(|e| e.to_string())?;
+        Ok(Box::new(cap))
+    }
+
+    fn audio_encoder(&self) -> Result<Box<dyn AudioEncoder>, String> {
+        let enc = OpusEncoder::new().map_err(|e| e.to_string())?;
+        Ok(Box::new(enc))
+    }
+
+    fn capturer(&self, config: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
+        self.capture.open_capturer(config)
+    }
+
+    fn encoder(&self, config: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>> {
+        create_encoder(config)
+    }
+
+    fn input_available(&self) -> bool {
+        self.eis_available.load(Relaxed)
+    }
+
+    fn input_sink(&self) -> Result<Box<dyn InputSink>, String> {
+        let inj = self.ensure_eis()?;
+        Ok(Box::new(EiSink {
+            inj,
+            clipboard: Arc::clone(&self.clipboard_ref),
+        }))
+    }
+
+    fn clipboard(&self) -> Result<Box<dyn ClipPlatform>, String> {
+        let board = match self.broker.clipboard_channel().map_err(|e| e.to_string())? {
+            ClipboardChannel::Mutter { conn, session_path } => {
+                LinuxClipboard::new_mutter(conn, session_path)
+                    .map_err(|e| format!("Mutter clipboard: {e}"))?
+            }
+            ClipboardChannel::Portal { conn, session_path } => {
+                LinuxClipboard::new_portal(conn, session_path)
+                    .map_err(|e| format!("Portal clipboard: {e}"))?
+            }
+            ClipboardChannel::ExtDataControl { wayland_display } => {
+                LinuxClipboard::new_ext_data_control(wayland_display)
+                    .map_err(|e| format!("ext-data-control clipboard: {e}"))?
+            }
+            ClipboardChannel::None => {
+                return Err("RemoteDesktop clipboard is not enabled by this session broker".into());
+            }
+        };
+        let shared = Arc::new(Mutex::new(board));
+        *self.clipboard_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
+        Ok(Box::new(SharedClipboard(shared)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_refines_geometry_from_matching_eis_region() {
+        let disp = LinuxDisplay {
+            display_id: 1,
+            connector: "Meta-0".into(),
+            mapping_id: "map-primary".into(),
+            origin_points: (0.0, 0.0),
+            size_points: (1920.0, 1080.0),
+            size_pixels: (2880, 1620),
+            scale: 1.5,
+            refresh_hz: 60,
+            name: "Primary".into(),
+            primary: true,
+        };
+        let regs = vec![
+            EisRegion {
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale: 1.0,
+                mapping_id: Some("map-secondary".into()),
+            },
+            EisRegion {
+                x: 100,
+                y: 50,
+                width: 1920,
+                height: 1080,
+                scale: 1.5,
+                mapping_id: Some("map-primary".into()),
+            },
+        ];
+        let info = describe(&disp, &regs);
+        assert_eq!(info.origin_points, (100.0, 50.0));
+        assert_eq!(info.size_points, (1920.0, 1080.0));
+        assert_eq!(info.size_pixels, (2880, 1620));
+    }
+
+    /// Live GNOME Mutter smoke test: verifies shared-peer clipboard (`SetSelection`
+    /// succeeds with zero `AccessDenied`), EIS readiness (`input_available()`),
+    /// display enumeration, and NVENC capability probe.
+    ///
+    /// Run on a GNOME Wayland host with:
+    /// `cargo test -p nexa-agent --bin nexa-agent real_linux::tests::live_mutter_clipboard_and_nvenc_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_mutter_clipboard_and_nvenc_smoke() {
+        let plat = RealPlatform::new(false);
+        assert!(
+            plat.input_available(),
+            "EIS handshake should succeed on live GNOME Mutter host"
+        );
+        // Keep an EIS sink alive during the test so headless GNOME's seat exposes a
+        // virtual keyboard for `wl-paste` / `wl-copy` even when no viewer is connected.
+        let _sink = plat.input_sink().expect("input_sink()");
+        let displays = plat.displays().expect("displays()");
+        assert!(!displays.is_empty(), "expected at least one display");
+        eprintln!("[live] displays={displays:?}");
+
+        let mut clip = plat.clipboard().expect("clipboard()");
+        let payload = Bytes::from_static(b"nexadesk-phase0-mutter-clipboard-ok");
+        let formats = vec![FormatInfo::of(ClipKind::Text, &payload)];
+        clip.write_promise(
+            (1, nexa_clip::DeviceId([1u8; 16])),
+            &formats,
+            &[(ClipKind::Text, payload.clone())],
+        )
+        .expect("SetSelection via owning Mutter D-Bus connection must not return AccessDenied");
+        eprintln!("[live] Mutter SetSelection succeeded (zero AccessDenied)");
+
+        // If `wl-paste` is available and the Wayland seat has a keyboard, verify a real
+        // Wayland app actually receives the SelectionTransfer bytes.
+        let mut seat_has_kb = false;
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+        {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                seat_has_kb = true;
+                let got = String::from_utf8_lossy(&out.stdout);
+                eprintln!("[live] wl-paste read back: {got:?}");
+                assert_eq!(
+                    got, "nexadesk-phase0-mutter-clipboard-ok",
+                    "wl-paste must read the exact bytes served via Mutter SelectionTransfer"
+                );
+            } else if stderr.contains("seat has no keyboard") {
+                eprintln!("[live] skipping wl-paste/wl-copy subcheck (headless seat has no wl_keyboard)");
+            } else {
+                panic!("wl-paste failed: {stderr}");
+            }
+        }
+
+        // Also verify synthetic text slot does not return AccessDenied and serves UTF-8/CJK.
+        let board = plat
+            .clipboard_ref
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("clipboard_ref populated");
+        board
+            .lock()
+            .unwrap()
+            .write_synthetic_text("你好 NexaDesk")
+            .expect("write_synthetic_text via owning Mutter connection");
+        if seat_has_kb
+            && let Ok(out) = std::process::Command::new("wl-paste")
+                .arg("--no-newline")
+                .output()
+        {
+            assert!(
+                out.status.success(),
+                "wl-paste synthetic failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got = String::from_utf8_lossy(&out.stdout);
+            eprintln!("[live] wl-paste read back synthetic text: {got:?}");
+            assert_eq!(got, "你好 NexaDesk");
+        }
+        eprintln!("[live] Mutter synthetic text SetSelection succeeded");
+
+        // Verify host -> viewer direction via `wl-copy` -> `SelectionOwnerChanged` -> `poll()`.
+        if seat_has_kb
+            && let Ok(mut child) = std::process::Command::new("wl-copy")
+                .arg("--")
+                .arg("host-to-viewer-roundtrip")
+                .spawn()
+        {
+            let mut got_local = None;
+            for _ in 0..40 {
+                if let Ok(Some(snap)) = clip.poll() {
+                    got_local = Some(snap);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let snap = got_local.expect("SelectionOwnerChanged + SelectionRead should deliver local copy");
+            eprintln!("[live] host->viewer poll snapshot formats={:?}", snap.formats);
+            let text = snap
+                .data
+                .iter()
+                .find(|(k, _)| *k == ClipKind::Text)
+                .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+            assert_eq!(text.as_deref(), Some("host-to-viewer-roundtrip"));
+        }
+
+        let caps = nexa_media::linux::nvenc::probe_caps();
+        eprintln!("[live] NVENC caps={caps:?}");
+        assert!(
+            !caps.encode.is_empty(),
+            "expected NVENC hardware encode capabilities on RTX host"
+        );
+
+        // Live PipeWire video capture + NVENC encode smoke (verifies DMA-BUF negotiation or
+        // clean renegotiation to MemFd on real GNOME Shell + PipeWire).
+        use nexa_media::{CaptureEvent, EncodeOpts, NativeImage};
+        use nexa_wire::control::{Chroma, Codec, Mode};
+        let first = &displays[0];
+        let mut cap = plat
+            .capturer(CaptureConfig {
+                display: first.display_id,
+                width: first.size_pixels.0,
+                height: first.size_pixels.1,
+                fps: 60,
+                show_cursor: true,
+                chroma: Chroma::Yuv444,
+            })
+            .expect("open live Mutter PipeWire capturer");
+        let frame = match cap
+            .next(std::time::Duration::from_secs(5))
+            .expect("live PipeWire capture next")
+        {
+            CaptureEvent::Frame(f) => f,
+            CaptureEvent::Idle => panic!("expected CaptureEvent::Frame from live PipeWire, got Idle"),
+            CaptureEvent::ModeChanged(m) => {
+                panic!("expected CaptureEvent::Frame from live PipeWire, got ModeChanged({m:?})")
+            }
+            CaptureEvent::AccessLost => {
+                panic!("expected CaptureEvent::Frame from live PipeWire, got AccessLost")
+            }
+        };
+        let (surface_kind, fw, fh) = match &frame.image {
+            NativeImage::Gpu(g) => ("GPU zero-copy DMA-BUF", g.width(), g.height()),
+            NativeImage::Bgra(b) => ("CPU FramePool MemFd", b.width, b.height),
+            NativeImage::Cpu(c) => ("CPU", c.width, c.height),
+        };
+        eprintln!("[live] PipeWire captured {fw}x{fh} via {surface_kind}");
+        assert_eq!((fw, fh), first.size_pixels);
+
+        let mut enc = plat
+            .encoder(EncoderConfig {
+                codec: Codec::Hevc,
+                chroma: Chroma::Yuv444,
+                mode: Mode::default(),
+                width: fw,
+                height: fh,
+                fps: 60,
+                bitrate_bps: 8_000_000,
+            })
+            .expect("create NVENC HEVC 4:4:4 encoder");
+        let mut bs = Vec::new();
+        let meta = enc
+            .encode(&frame, 1, EncodeOpts { force_key: true }, &mut bs)
+            .expect("encode live PipeWire frame");
+        eprintln!(
+            "[live] encoded live PipeWire frame: {} bytes (key={}, hw={})",
+            bs.len(),
+            meta.key,
+            enc.caps().hardware
+        );
+        assert!(meta.key && !bs.is_empty());
+    }
+
+    /// Live `ExtWaylandBroker` end-to-end smoke test against any Wayland compositor
+    /// supporting `ext-image-copy-capture-v1` + `ext-data-control-v1` (e.g. headless Sway 1.12,
+    /// Hyprland, Niri, COSMIC, LabWC).
+    ///
+    /// Verifies:
+    /// 1. `probe_ext_wayland()` detects capture + data-control globals.
+    /// 2. `ExtWaylandBroker::displays()` enumerates the live `wl_output`.
+    /// 3. `LinuxCaptureHub` captures a real frame via `ext-image-copy-capture-v1`.
+    /// 4. `EncoderRegistry` (`create_encoder`) encodes that live captured frame.
+    /// 5. `ext-data-control-v1` clipboard round-trips viewer->host (`wl-paste`),
+    ///    host->viewer (`wl-copy`), and suppresses `x-kde-passwordManagerHint`.
+    #[test]
+    #[ignore]
+    fn live_ext_wayland_sway_capture_and_clipboard() {
+        use nexa_media::linux::{ExtWaylandBroker, probe_ext_wayland};
+        use nexa_media::{CaptureConfig, CaptureEvent, EncodeOpts, EncoderConfig, NativeImage};
+        use nexa_wire::control::{Chroma, Codec, Mode};
+        use std::time::Duration;
+
+        let display = std::env::var("WAYLAND_DISPLAY").expect("WAYLAND_DISPLAY must be set");
+        let probe = probe_ext_wayland(Some(&display));
+        eprintln!("[live-ext] probe={probe:?}");
+        assert!(probe.capture_available(), "ext-image-copy-capture-v1 unavailable");
+        assert!(probe.has_data_control, "ext-data-control-v1 unavailable");
+
+        let broker = ExtWaylandBroker::with_display(Some(display.clone()))
+            .expect("ExtWaylandBroker::with_display");
+        let plat = RealPlatform::from_broker(broker);
+        assert!(
+            !plat.input_available() || std::env::var_os("LIBEI_SOCKET").is_some(),
+            "input_available() must stay honest when LIBEI_SOCKET is unset"
+        );
+
+        let displays = plat.displays().expect("displays()");
+        eprintln!("[live-ext] displays={displays:?}");
+        assert!(!displays.is_empty(), "expected at least one wl_output");
+        let first = &displays[0];
+
+        // Capture a real frame through `ext-image-copy-capture-v1` -> `Fanout` -> `LinuxCapturer`.
+        let mut cap = plat
+            .capturer(CaptureConfig {
+                display: first.display_id,
+                width: first.size_pixels.0,
+                height: first.size_pixels.1,
+                fps: 30,
+                show_cursor: true,
+                chroma: Chroma::Yuv420,
+            })
+            .expect("open ext-wayland capturer");
+        let frame = match cap.next(Duration::from_secs(5)).expect("capture next") {
+            CaptureEvent::Frame(f) => f,
+            CaptureEvent::Idle => panic!("expected CaptureEvent::Frame, got Idle"),
+            CaptureEvent::ModeChanged(m) => panic!("expected Frame, got ModeChanged({m:?})"),
+            CaptureEvent::AccessLost => panic!("expected Frame, got AccessLost"),
+        };
+        let (fw, fh) = match &frame.image {
+            NativeImage::Bgra(b) => (b.width, b.height),
+            NativeImage::Gpu(g) => (g.width(), g.height()),
+            NativeImage::Cpu(c) => (c.width, c.height),
+        };
+        eprintln!("[live-ext] captured frame {fw}x{fh} dirty={:?}", frame.dirty);
+        assert_eq!(fw, first.size_pixels.0);
+        assert_eq!(fh, first.size_pixels.1);
+
+        // Encode the captured frame via the active EncoderRegistry backend.
+        let mut enc = plat
+            .encoder(EncoderConfig {
+                codec: Codec::H264,
+                chroma: Chroma::Yuv420,
+                mode: Mode::default(),
+                width: fw,
+                height: fh,
+                fps: 30,
+                bitrate_bps: 4_000_000,
+            })
+            .expect("create_encoder");
+        let mut encoded_bytes = Vec::new();
+        let meta = enc
+            .encode(
+                &frame,
+                1,
+                EncodeOpts { force_key: true },
+                &mut encoded_bytes,
+            )
+            .expect("encode live ext-wayland frame");
+        eprintln!(
+            "[live-ext] encoded IDR {} bytes (key={}, hw={})",
+            encoded_bytes.len(),
+            meta.key,
+            enc.caps().hardware
+        );
+        assert!(meta.key && !encoded_bytes.is_empty());
+
+        // Bidirectional `ext-data-control-v1` clipboard verification.
+        let mut clip = plat.clipboard().expect("ext-data-control clipboard");
+        let viewer_msg = "ext-wayland-viewer-to-host";
+        clip.write_promise(
+            (1, nexa_clip::DeviceId([0x42u8; 16])),
+            &[FormatInfo::of(ClipKind::Text, viewer_msg.as_bytes())],
+            &[(ClipKind::Text, Bytes::from_static(viewer_msg.as_bytes()))],
+        )
+        .expect("write_promise over ext-data-control");
+        std::thread::sleep(Duration::from_millis(100));
+
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "wl-paste failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got = String::from_utf8_lossy(&out.stdout);
+            eprintln!("[live-ext] wl-paste got: {got:?}");
+            assert_eq!(got, viewer_msg);
+        }
+
+        // Host -> viewer direction via `wl-copy` -> `poll()`.
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .arg("--")
+            .arg("ext-wayland-host-to-viewer")
+            .spawn()
+        {
+            let mut got_local = None;
+            for _ in 0..40 {
+                if let Ok(Some(snap)) = clip.poll() {
+                    got_local = Some(snap);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let snap = got_local.expect("ext-data-control should deliver local wl-copy snapshot");
+            assert!(!snap.sensitive);
+            let text = snap
+                .data
+                .iter()
+                .find(|(k, _)| *k == ClipKind::Text)
+                .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+            eprintln!("[live-ext] host->viewer got: {text:?}");
+            assert_eq!(text.as_deref(), Some("ext-wayland-host-to-viewer"));
+        }
+
+        // Sensitive MIME suppression test: wl-copy advertising x-kde-passwordManagerHint
+        // must be flagged `sensitive = true` with zero payload bytes read!
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .args(["--type", "x-kde-passwordManagerHint", "--", "super-secret-pw"])
+            .spawn()
+        {
+            let mut got_sens = None;
+            for _ in 0..40 {
+                if let Ok(Some(snap)) = clip.poll() {
+                    got_sens = Some(snap);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let snap = got_sens.expect("sensitive selection should produce sensitive marker snapshot");
+            eprintln!("[live-ext] sensitive snapshot: sensitive={}, data_len={}", snap.sensitive, snap.data.len());
+            assert!(snap.sensitive);
+            assert!(snap.data.is_empty(), "must never read bytes from sensitive selection");
+        }
+    }
+
+    #[test]
+    fn portal_broker_connects_eis_at_most_once_and_input_available_never_probes() {
+        use nexa_media::linux::{BrokerKind, ClipboardChannel, LinuxDisplay, StreamTarget};
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SingleUsePortalBroker {
+            eis_calls: Arc<AtomicUsize>,
+        }
+
+        impl SessionBroker for SingleUsePortalBroker {
+            fn kind(&self) -> BrokerKind {
+                BrokerKind::Portal
+            }
+            fn displays(&self) -> nexa_media::Result<Vec<LinuxDisplay>> {
+                Ok(vec![LinuxDisplay {
+                    display_id: 0,
+                    connector: "DP-1".into(),
+                    origin_points: (0.0, 0.0),
+                    size_points: (1920.0, 1080.0),
+                    size_pixels: (1920, 1080),
+                    scale: 1.0,
+                    refresh_hz: 60,
+                    primary: true,
+                    name: "Portal-0".into(),
+                    mapping_id: "portal-0".into(),
+                }])
+            }
+            fn ensure_stream(&self, _display_id: u32) -> nexa_media::Result<StreamTarget> {
+                Err(nexa_media::MediaError::Other("unused".into()))
+            }
+            fn connect_eis(&self) -> nexa_media::Result<OwnedFd> {
+                let n = self.eis_calls.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    return Err(nexa_media::MediaError::Other(
+                        "Session is already connected".into(),
+                    ));
+                }
+                Err(nexa_media::MediaError::Other("no mock EIS server".into()))
+            }
+            fn clipboard_channel(&self) -> nexa_media::Result<ClipboardChannel> {
+                Ok(ClipboardChannel::None)
+            }
+            fn shutdown(&self) {}
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plat = RealPlatform::from_broker(Arc::new(SingleUsePortalBroker {
+            eis_calls: Arc::clone(&calls),
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!plat.input_available());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let _ = plat.displays().expect("displays");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(!plat.input_available());
+        assert!(!plat.input_available());
+        assert!(plat.input_sink().is_err());
+        assert!(plat.input_sink().is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "PortalBroker must never invoke ConnectToEIS more than once per session"
+        );
+    }
+}

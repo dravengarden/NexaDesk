@@ -22,12 +22,84 @@ use tokio::sync::mpsc;
 use crate::{
     StreamStats, WebConfig, WebEvent, WebHost, WebScreen,
     display::{self, Shown},
+    refine::{self, REFINE_IDLE_AFTER, RefineMsg, Refiner},
 };
 
 pub(crate) struct Frame {
     pub data: Vec<u8>,
     /// Since the stream started; becomes the RTP timestamp.
     pub at: Duration,
+}
+
+pub(crate) struct AudioFrame {
+    pub data: Vec<u8>,
+    /// 48 kHz sample count since the audio stream started (960 per 20 ms Opus packet).
+    pub ticks: u64,
+}
+
+pub(crate) struct AudioThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioThread {
+    pub(crate) fn spawn(
+        host: Arc<dyn WebHost>,
+        out: mpsc::Sender<AudioFrame>,
+    ) -> Option<Self> {
+        let mut capture = host.audio_capture().ok()?;
+        let mut encoder = nexa_opus::Encoder::new(64_000).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("web-audio-encode".into())
+            .spawn(move || {
+                let mut pcm: Vec<f32> = Vec::with_capacity(nexa_media::AUDIO_FRAME_LEN * 4);
+                let mut opus = Vec::new();
+                let mut ticks: u64 = 0;
+                while !stop_bg.load(Relaxed) {
+                    match capture.next(Duration::from_millis(40)) {
+                        Ok(Some(chunk)) => {
+                            pcm.extend_from_slice(&chunk.samples);
+                            while pcm.len() >= nexa_media::AUDIO_FRAME_LEN {
+                                opus.clear();
+                                let res =
+                                    encoder.encode(&pcm[..nexa_media::AUDIO_FRAME_LEN], &mut opus);
+                                pcm.drain(..nexa_media::AUDIO_FRAME_LEN);
+                                if res.is_ok() && !opus.is_empty() {
+                                    let pkt = AudioFrame {
+                                        data: opus.clone(),
+                                        ticks,
+                                    };
+                                    ticks = ticks.wrapping_add(nexa_media::AUDIO_FRAME_SAMPLES as u64);
+                                    if let Err(mpsc::error::TrySendError::Closed(_)) =
+                                        out.try_send(pkt)
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AudioThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// What the person in the browser asked for. `Auto` follows the network on its own.
@@ -201,6 +273,10 @@ pub(crate) struct Control {
     pub sending: std::sync::Mutex<(u32, u32, u32)>,
     /// Set when the page's channel opens: the cursor feed says everything again.
     pub cursor_resync: Arc<AtomicBool>,
+    /// True while the browser has the `"refine"` DataChannel open.
+    pub refine_active: Arc<AtomicBool>,
+    /// Set when `"refine"` opens: re-announce epoch and refine the full static frame.
+    pub refine_resync: Arc<AtomicBool>,
     /// The display the page asked for (`display.rs`), set by the WebRTC loop; the
     /// thread switches to it, or says why not.
     pub display: std::sync::Mutex<Option<display::Wanted>>,
@@ -227,8 +303,12 @@ pub(crate) struct Stream {
     /// The display captured; a switch changes it for input and the cursor too.
     pub shown: Arc<Shown>,
     pub show_cursor: bool,
+    /// Negotiated WebRTC video codec (`Codec::Hevc` or `Codec::H264`).
+    pub codec: Codec,
     /// Where the page is told about a display switch (the `input` channel).
     pub notes: Option<mpsc::Sender<String>>,
+    /// Where lossless 4:4:4 static-screen refinement messages go (the `refine` channel).
+    pub refine: Option<mpsc::Sender<RefineMsg>>,
 }
 
 impl MediaThread {
@@ -259,6 +339,7 @@ fn configs(
     p: Preset,
     bitrate_bps: u32,
     show_cursor: bool,
+    codec: Codec,
 ) -> (CaptureConfig, EncoderConfig) {
     let (w, h) = stream_size(screen.size_pixels, p.max_size);
     (
@@ -271,7 +352,7 @@ fn configs(
             chroma: Chroma::Yuv420,
         },
         EncoderConfig {
-            codec: Codec::H264,
+            codec,
             chroma: Chroma::Yuv420,
             mode: Mode::Balanced,
             width: w,
@@ -377,7 +458,9 @@ fn run(
         id,
         shown,
         show_cursor,
+        codec,
         notes,
+        refine,
     } = stream;
     let mut screen = shown.screen();
     // A note about a switch that did not fit in the queue: tried again each turn.
@@ -385,7 +468,7 @@ fn run(
     let take_preset = || ctl.preset.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut current = take_preset().ok_or("no stream settings")?;
     let mut bitrate = start_bps;
-    let (mut capture, mut encode) = configs(&screen, current, bitrate, show_cursor);
+    let (mut capture, mut encode) = configs(&screen, current, bitrate, show_cursor, codec);
     let (mut capturer, mut encoder) = stages(&*host, capture, encode)?;
     *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
         (capture.width, capture.height, capture.fps);
@@ -400,6 +483,7 @@ fn run(
     let mut last: Option<NativeImage> = None;
     let mut last_content = Instant::now();
     let mut refresh_step = IDLE_REFRESH_AFTER.len();
+    let mut refiner = Refiner::new();
     let mut failures = 0;
     let mut sent_at: Option<Duration> = None;
     let mut stats = StreamStats::default();
@@ -425,13 +509,19 @@ fn run(
             && next != current
         {
             current = next;
-            (capture, encode) = configs(&screen, current, bitrate, show_cursor);
+            (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
             // The old stages go first (see `stages`), the old picture with them.
             last = None;
             drop((capturer, encoder));
             (capturer, encoder) = stages(&*host, capture, encode)?;
             *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                 (capture.width, capture.height, capture.fps);
+            if let Some(tx) = &refine {
+                let msg = refiner.reset(capture.width, capture.height);
+                if ctl.refine_active.load(Relaxed) {
+                    let _ = tx.try_send(msg);
+                }
+            }
             first = true;
         }
         // Another display: a new capture and encoder, at the same stream setting.
@@ -447,7 +537,7 @@ fn run(
                 }
                 Some((index, d)) => {
                     let (next_capture, next_encode) =
-                        configs(&d.screen, current, bitrate, show_cursor);
+                        configs(&d.screen, current, bitrate, show_cursor, codec);
                     // The old stages go first (see `stages`): one capture at a time.
                     last = None;
                     drop((capturer, encoder));
@@ -487,7 +577,19 @@ fn run(
             };
             *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                 (capture.width, capture.height, capture.fps);
+            if let Some(tx) = &refine {
+                let msg = refiner.reset(capture.width, capture.height);
+                if ctl.refine_active.load(Relaxed) {
+                    let _ = tx.try_send(msg);
+                }
+            }
             note = Some(display::note(shown.index(), &screen, &displays, err));
+        }
+        if ctl.refine_resync.swap(false, Relaxed)
+            && let Some(tx) = &refine
+            && let Some(msg) = refiner.on_resync()
+        {
+            let _ = tx.try_send(msg);
         }
         if let (Some(n), Some(tx)) = (note.take(), &notes)
             && let Err(mpsc::error::TrySendError::Full(n)) = tx.try_send(n)
@@ -500,6 +602,13 @@ fn run(
                 last = Some(f.image.clone());
                 last_content = Instant::now();
                 refresh_step = 0;
+                if let Some(tx) = &refine {
+                    let src_dims = refine::source_dimensions(&f.image);
+                    let msg = refiner.on_new_frame(capture.width, capture.height, src_dims, &f.dirty);
+                    if ctl.refine_active.load(Relaxed) {
+                        let _ = tx.try_send(msg);
+                    }
+                }
                 f
             }
             Ok(CaptureEvent::Idle) => {
@@ -515,6 +624,13 @@ fn run(
                     &mut stats,
                 ) {
                     return Ok(());
+                }
+                if ctl.refine_active.load(Relaxed)
+                    && last_content.elapsed() >= REFINE_IDLE_AFTER
+                    && refiner.has_work()
+                    && let (Some(img), Some(tx)) = (last.as_ref(), refine.as_ref())
+                {
+                    refiner.pump_idle(img, tx);
                 }
                 let due = refresh_step < IDLE_REFRESH_AFTER.len()
                     && last_content.elapsed() >= IDLE_REFRESH_AFTER[refresh_step];
@@ -538,10 +654,32 @@ fn run(
                 }
             }
             Ok(CaptureEvent::ModeChanged(_) | CaptureEvent::AccessLost) => {
-                // Start over at the same size: the browser scales whatever arrives.
+                // Re-read displays so `screen`, `shown`, and the browser's `pts` stay
+                // aligned after a host resolution or scale change.
+                let displays = host.displays().unwrap_or_default();
+                if let Some((idx, d)) = displays
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.screen.display == screen.display)
+                    .or_else(|| displays.first().map(|d| (0, d)))
+                {
+                    let idx = idx as u32;
+                    screen = d.screen;
+                    shown.set(idx, screen);
+                    (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
+                    note = Some(display::note(idx, &screen, &displays, None));
+                }
                 last = None;
                 drop((capturer, encoder));
                 (capturer, encoder) = stages(&*host, capture, encode)?;
+                *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (capture.width, capture.height, capture.fps);
+                if let Some(tx) = &refine {
+                    let msg = refiner.reset(capture.width, capture.height);
+                    if ctl.refine_active.load(Relaxed) {
+                        let _ = tx.try_send(msg);
+                    }
+                }
                 first = true;
                 continue;
             }
@@ -643,7 +781,9 @@ mod tests {
             id: 0,
             shown: Shown::new(0, screen),
             show_cursor: false,
+            codec: Codec::H264,
             notes,
+            refine: None,
         }
     }
 

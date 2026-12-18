@@ -15,7 +15,7 @@ use nexa_clip::{ClipKind, DeviceId, FormatInfo};
 use nexa_media::{CaptureConfig, Capturer, Encoder, EncoderConfig};
 use nexa_session::clip::ClipPlatform;
 use nexa_session::{
-    handshake::{AuthKind, ConsentPeer, ConsentRequest},
+    handshake::{AuthKind, ConsentAnswer, ConsentPeer, ConsentRequest},
     input::InputSink,
 };
 use nexa_web::{
@@ -111,6 +111,23 @@ impl WebHost for AgentWeb {
         self.platform.encoder(config)
     }
 
+    fn supports_hevc(&self) -> bool {
+        self.shared.upgrade().is_some_and(|s| {
+            s.host
+                .caps
+                .encode
+                .iter()
+                .any(|c| c.codec == nexa_wire::control::Codec::Hevc as i32)
+        })
+    }
+
+    fn audio_capture(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioCapture>> {
+        let display = self.platform.screen().map(|s| s.display_id).unwrap_or(0);
+        self.platform
+            .audio_capture(display)
+            .map_err(nexa_media::MediaError::Other)
+    }
+
     fn input_available(&self) -> bool {
         self.platform.input_available()
     }
@@ -155,16 +172,23 @@ impl WebHost for AgentWeb {
         }
         // A secret (the fixed password, the one-time code) lets the browser in: nobody
         // has to click Allow. The banner still shows the session.
-        let code_asks = self
-            .shared
-            .upgrade()
-            .is_some_and(|s| s.host.policy.code_asks);
+        let (code_asks, policy_allow_terminal, allow_terminal) =
+            self.shared.upgrade().map_or((false, false, false), |s| {
+                (
+                    s.host.policy.code_asks,
+                    s.host.policy.allow_terminal,
+                    s.host.policy.allow_terminal
+                        && s.allow_browser_terminal
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                )
+            });
         if r.auth == BrowserAuth::Password || (r.auth == BrowserAuth::Code && !code_asks) {
             return BrowserAnswer {
                 allow: true,
                 input: r.input_available,
                 clipboard: true,
-                terminal: true,
+                audio: true,
+                terminal: allow_terminal,
             };
         }
         let request = ConsentRequest {
@@ -196,12 +220,7 @@ impl WebHost for AgentWeb {
             cancelled: r.cancelled.clone(),
         };
         let answer = self.ui.ask(&request, timeout);
-        BrowserAnswer {
-            allow: answer.allow && answer.perms.view,
-            input: answer.perms.input,
-            clipboard: answer.perms.clipboard,
-            terminal: answer.perms.terminal,
-        }
+        browser_answer_from_consent(&answer, policy_allow_terminal)
     }
 
     fn event(&self, event: WebEvent) {
@@ -310,6 +329,19 @@ impl BrowserClipboard {
     }
 }
 
+fn browser_answer_from_consent(
+    answer: &ConsentAnswer,
+    policy_allow_terminal: bool,
+) -> BrowserAnswer {
+    BrowserAnswer {
+        allow: answer.allow && answer.perms.view,
+        input: answer.perms.input,
+        clipboard: answer.perms.clipboard,
+        audio: answer.perms.audio,
+        terminal: answer.perms.terminal && policy_allow_terminal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +394,41 @@ mod tests {
             ..StreamStats::default()
         };
         assert!(stream_stats_line(1, &idle).contains("encode 0.0 ms, sent 0.00 Mbit/s"));
+    }
+
+    #[test]
+    fn browser_consent_respects_audio_and_policy_terminal() {
+        let mut perms = Permissions {
+            view: true,
+            input: true,
+            clipboard: false,
+            file: false,
+            audio: false,
+            terminal: true,
+        };
+        let ans_no_audio = ConsentAnswer {
+            allow: true,
+            perms: perms.clone(),
+            save: false,
+            skip_next_time: false,
+        };
+        let got = browser_answer_from_consent(&ans_no_audio, true);
+        assert!(got.allow);
+        assert!(!got.audio, "audio must remain false unless granted in consent");
+        assert!(got.terminal);
+
+        // Policy disallowing terminal clamps terminal even if ticked.
+        let got_clamped = browser_answer_from_consent(&ans_no_audio, false);
+        assert!(!got_clamped.terminal);
+
+        // Explicitly granting audio propagates `audio: true`.
+        perms.audio = true;
+        let ans_with_audio = ConsentAnswer {
+            allow: true,
+            perms,
+            save: false,
+            skip_next_time: false,
+        };
+        assert!(browser_answer_from_consent(&ans_with_audio, true).audio);
     }
 }

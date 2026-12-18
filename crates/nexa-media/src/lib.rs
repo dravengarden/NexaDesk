@@ -19,6 +19,16 @@ pub mod layout;
 /// VideoToolbox and Metal; the capture and host parts only on macOS.
 #[cfg(target_vendor = "apple")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+pub mod frame;
+#[cfg(target_os = "linux")]
+pub mod preflight;
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+pub mod linux;
+#[cfg(all(test, not(target_vendor = "apple")))]
+#[allow(dead_code)]
+#[path = "macos/bitstream.rs"]
+mod macos_bitstream_tests;
 #[cfg(any(windows, test))]
 mod resample;
 #[cfg(windows)]
@@ -62,6 +72,13 @@ pub enum NativeImage {
     /// NV12 in video memory, for a hardware encoder on the same device.
     #[cfg(windows)]
     Texture(windows::GpuFrame),
+    /// Refcounted BGRA desktop surface copied from PipeWire (Linux MemFd / FramePool).
+    #[cfg(target_os = "linux")]
+    Bgra(std::sync::Arc<frame::BgraFrame>),
+    /// Owned, refcounted GPU surface copied synchronously inside PipeWire's callback
+    /// (Linux zero-copy DMA-BUF -> CUDA/VA-API). Never holds a borrowed `pw_buffer`.
+    #[cfg(target_os = "linux")]
+    Gpu(std::sync::Arc<dyn frame::GpuSurfaceOps>),
     Cpu(std::sync::Arc<CpuFrame>),
 }
 
